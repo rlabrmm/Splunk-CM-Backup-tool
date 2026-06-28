@@ -60,8 +60,8 @@ sudo chown -R splunk-backup:splunk-backup /opt/splunk-backup
 ### 2. Install Script
 
 ```bash
-git clone x
-cd x
+git clone https://github.com/rlabrmm/Splunk-CM-Backup-tool
+cd Splunk-CM-Backup-tool
 sudo cp splunk_backup_primary.py /opt/splunk-backup/
 sudo chmod +x /opt/splunk-backup/splunk_backup_primary.py
 ```
