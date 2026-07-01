@@ -433,12 +433,18 @@ class SplunkBackupTool:
                 
                 # Build backup paths
                 bucket_name = self._extract_bucket_name(bucket_id)
+
+                # Skip hot buckets — only back up db_ (warm/cold) buckets
+                if bucket_name is None:
+                    self.stats["unresolved"] += 1
+                    continue
+
                 source_path = f"{selected.server_name}:{self.args.base_remote_path}/{selected.index}/db/{bucket_name}"
+                # Destination path is a placeholder; actual name is resolved at rsync time
                 dest_path = os.path.join(
                     self.args.destination,
                     selected.index,
-                    "db",
-                    bucket_name
+                    "db"
                 )
                 
                 backup_rec = BackupRecord(
@@ -509,20 +515,24 @@ class SplunkBackupTool:
         self.stats["missing_server_name"] += 1
         return None, "unresolved", "No peer with server_name found"
     
-    def _extract_bucket_name(self, bucket_id: str) -> str:
-        """Extract bucket directory name from bucket_id"""
-        # Handle URL format: https://.../.../bucketname
+    def _extract_bucket_name(self, bucket_id: str) -> Optional[str]:
+        """Extract bucket source glob pattern from bucket_id.
+
+        Returns a glob string matching both:
+          - db_TIMESTAMPS_NUM_GUID (warm/cold with timestamps)
+          - NUM_GUID (just number and GUID)
+        Skips rb_ and hot buckets by pattern.
+        """
         if bucket_id.startswith('http'):
             bucket_id = bucket_id.split('/')[-1]
-        
-        # Bucket dirs can be: db_<latest>_<earliest>_<num>_<guid>, rb_<timestamps>_<num>_<guid>, or <num>_<guid>
-        # We need to find matching dir on indexer using wildcard pattern
+
         parts = bucket_id.split('~')
         if len(parts) == 3:
-            index, number, guid = parts
+            _index, number, guid = parts
+            # Match both db_*_NUM_GUID and bare NUM_GUID patterns
             return f"*_{number}_{guid}"
-        
-        return bucket_id
+
+        return None
     
     def _determine_actions(self, backup_records: List[BackupRecord]) -> List[BackupRecord]:
         """Determine which buckets need backup based on state"""
@@ -570,11 +580,6 @@ class SplunkBackupTool:
         for rec in records:
             self.stats["attempted"] += 1
             
-            # Ensure destination directory exists
-            dest_dir = Path(rec.backup_destination_path).parent
-            if not self.args.dry_run:
-                dest_dir.mkdir(parents=True, exist_ok=True)
-            
             # Build rsync command
             rsync_cmd = self._build_rsync_command(rec)
             
@@ -586,12 +591,16 @@ class SplunkBackupTool:
                 )
                 continue
             
+            rsync_cmd, resolved_dest = rsync_cmd
             rsync_commands.append(rsync_cmd)
             
             if self.args.dry_run:
                 self.logger.info(f"[DRY-RUN] {rsync_cmd}")
                 continue
             
+            # Create destination directory (using resolved name, not the wildcard placeholder)
+            Path(resolved_dest).mkdir(parents=True, exist_ok=True)
+
             # Execute rsync
             try:
                 self.logger.info(f"Backing up: {rec.bucket_id} from {rec.server_name}")
@@ -639,22 +648,29 @@ class SplunkBackupTool:
             self._save_commands(rsync_commands)
     
     def _find_bucket_dir(self, server: str, base_path: str, pattern: str) -> Optional[str]:
-        """Find actual bucket directory on indexer using SSH"""
+        """Find actual bucket directory on indexer using SSH.
+        
+        Returns db_TIMESTAMPS_NUM_GUID or NUM_GUID buckets. Skips rb_ and hot_ buckets.
+        """
         try:
-            remote_cmd = f"ls -d {base_path}/{pattern} 2>/dev/null | head -1"
+            remote_cmd = f"ls -d {base_path}/{pattern} 2>/dev/null | grep -v -E '^{base_path}/(rb_|hot_)' | head -1"
             cmd = ["ssh", f"splunk@{server}", remote_cmd]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             if result.returncode == 0 and result.stdout.strip():
                 full_path = result.stdout.strip()
                 return full_path
             else:
-                self.logger.debug(f"Bucket not found: {pattern} on {server}")
+                self.logger.debug(f"Bucket not found (or is rb_/hot_): {pattern} on {server}")
         except Exception as e:
             self.logger.warning(f"SSH error for {pattern} on {server}: {e}")
         return None
 
-    def _build_rsync_command(self, rec: BackupRecord) -> str:
-        """Build rsync command for a backup record"""
+    def _build_rsync_command(self, rec: BackupRecord) -> Optional[Tuple[str, str]]:
+        """Build rsync command for a backup record.
+
+        Returns a tuple of (rsync_command, resolved_dest_path) or None if the
+        bucket directory cannot be found on the remote indexer.
+        """
         opts = self.args.rsync_opts
         
         # Extract server and path from source
@@ -666,17 +682,20 @@ class SplunkBackupTool:
                 actual_path = self._find_bucket_dir(server, os.path.dirname(path), os.path.basename(path))
                 if actual_path:
                     source = f"splunk@{server}:{actual_path}"
+                    # Extract the real bucket directory name from resolved path
+                    bucket_dir = os.path.basename(actual_path)
+                    dest = os.path.join(rec.backup_destination_path, bucket_dir)
                 else:
                     self.logger.error(f"Cannot resolve bucket directory: {path} on {server}")
                     return None
             else:
                 source = f"splunk@{server}:{path}"
+                dest = rec.backup_destination_path
         else:
             source = rec.backup_source_path
+            dest = rec.backup_destination_path
         
-        dest = rec.backup_destination_path
-        
-        return f"rsync {opts} {source}/ {dest}/"
+        return f"rsync {opts} {source}/ {dest}/", dest
     
     def _save_commands(self, commands: List[str]):
         """Save rsync commands to shell script"""

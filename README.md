@@ -1,10 +1,11 @@
 # Splunk Indexer Cluster Primary Bucket Backup Tool
 
-A production-ready Python tool for backing up Splunk indexer cluster buckets by intelligently selecting and copying PRIMARY bucket copies only, avoiding redundant backups of replicated data.
+A production-ready Python tool for backing up Splunk indexer cluster buckets by intelligently selecting and copying PRIMARY bucket copies only. The tool automatically filters for warm/cold (`db_*`) buckets and skips hot buckets and replicated (`rb_*`) buckets, avoiding redundant backups.
 
 ## Features
 
 - **Primary Copy Selection**: Automatically identifies and backs up only PRIMARY bucket copies using bucket flags
+- **Intelligent Bucket Filtering**: Only backs up warm/cold (`db_*`) buckets; skips hot buckets and replicated (`rb_*`) buckets
 - **JSON/CSV Input**: Supports both JSON and CSV formats from Splunk REST API
 - **Stateful Incremental Backup**: Tracks backup state in SQLite to avoid re-backing up unchanged buckets
 - **Service Mode**: Run continuously as a systemd service with configurable intervals
@@ -13,6 +14,7 @@ A production-ready Python tool for backing up Splunk indexer cluster buckets by 
 - **Dry-Run Mode**: Preview operations without executing
 - **Command Export**: Generate shell scripts of rsync commands for review or manual execution
 - **SSH-based Transfer**: Uses rsync over SSH for efficient, incremental transfers
+- **Correct Destination Naming**: Destination folders use actual bucket directory names from indexers (no wildcards)
 
 ## Requirements
 
@@ -60,8 +62,8 @@ sudo chown -R splunk-backup:splunk-backup /opt/splunk-backup
 ### 2. Install Script
 
 ```bash
-git clone https://github.com/rlabrmm/Splunk-CM-Backup-tool
-cd Splunk-CM-Backup-tool
+git clone x
+cd x
 sudo cp splunk_backup_primary.py /opt/splunk-backup/
 sudo chmod +x /opt/splunk-backup/splunk_backup_primary.py
 ```
@@ -98,6 +100,22 @@ sudo chown splunk-backup:splunk-backup /var/lib/splunk-backup
 
 ## Usage
 
+### ⚠️ CRITICAL: Configure Base Remote Path
+
+**Before running the tool**, determine where your Splunk indexers store bucket data:
+
+```bash
+# Check on any indexer
+ssh splunk@spl-idx1 "ls -d /data/*/db /opt/splunk/var/lib/splunk/*/db 2>/dev/null | head -1"
+```
+
+- If buckets are in `/data/<index>/db/`, use `--base-remote-path /data`
+- If buckets are in `/opt/splunk/var/lib/splunk/<index>/db/`, use `--base-remote-path /opt/splunk/var/lib/splunk` (default)
+
+**All examples below assume `/data` — adjust if your path differs.**
+
+---
+
 ### Get Bucket Data from Cluster Manager
 
 The tool requires bucket metadata from the Splunk Cluster Manager REST API:
@@ -114,6 +132,7 @@ curl -k -u admin:password \
 sudo -u splunk-backup /opt/splunk-backup/splunk_backup_primary.py \
   --input /opt/splunk-backup/full.json \
   --destination /backup/splunk \
+  --base-remote-path /data \
   --state-file /var/lib/splunk-backup/state.db \
   --execute \
   --mode once \
@@ -126,6 +145,7 @@ sudo -u splunk-backup /opt/splunk-backup/splunk_backup_primary.py \
 sudo -u splunk-backup /opt/splunk-backup/splunk_backup_primary.py \
   --input /opt/splunk-backup/full.json \
   --destination /backup/splunk \
+  --base-remote-path /data \
   --state-file /var/lib/splunk-backup/state.db \
   --dry-run \
   --log-file /var/log/splunk-backup.log
@@ -265,7 +285,26 @@ rb_1782029621_1782028779_98_34A8E488-1DBB-4250-8EB1-4443BB41CBE3/
 101_34A8E488-1DBB-4250-8EB1-4443BB41CBE3/
 ```
 
-The tool uses SSH to find matching directories with wildcard pattern `*_<number>_<guid>`.
+The tool uses SSH to find matching directories with wildcard pattern `*_<number>_<guid>`, then filters the results:
+
+| On-disk format | Example | Action |
+|---|---|---|
+| `db_LATEST_EARLIEST_NUM_GUID` | `db_1779657051_1779578150_234_BC7FDFDD-...` | **Backed up** (warm/cold) |
+| `NUM_GUID` | `309_34A8E488-...` | **Backed up** (warm/cold, no timestamp prefix) |
+| `rb_LATEST_EARLIEST_NUM_GUID` | `rb_1780183055_1780074867_238_34A8E488-...` | **Skipped** (replicated copy) |
+| `hot_v1_NUM` | `hot_v1_116` | **Skipped** (actively written, not stable) |
+
+The grep filter on the SSH command excludes any result starting with `rb_` or `hot_`, so only the two safe formats above are selected.
+
+### Destination Directory Naming
+
+**Important**: The destination directories use the **actual resolved bucket names** from the indexer, not wildcard patterns.
+
+For example:
+- Source on indexer: `/data/_audit/db/db_1782028686_1780736776_181_34A8E488-1DBB-4250-8EB1-4443BB41CBE3/`
+- Destination: `/backup/splunk/_audit/db/db_1782028686_1780736776_181_34A8E488-1DBB-4250-8EB1-4443BB41CBE3/`
+
+The tool performs SSH lookup to resolve the actual directory name on each indexer, ensuring proper naming.
 
 ### Incremental Backup State
 
@@ -278,6 +317,25 @@ Backup state is tracked in SQLite with:
 Only new or changed buckets are backed up in subsequent runs.
 
 ## Monitoring and Verification
+
+## Fixing Existing Wildcard-Named Backup Folders
+
+If you ran an earlier version of this tool, your backup destination may contain folders with literal `*` in their names (e.g., `*_181_34A8E488-1DBB-4250-8EB1-4443BB41CBE3`). The included `rename_wildcard_buckets.sh` script fixes this:
+
+```bash
+chmod +x rename_wildcard_buckets.sh
+./rename_wildcard_buckets.sh /backup/splunk
+```
+
+The script:
+- Recursively scans the entire backup path
+- Detects directories matching the `*_NUM_GUID` pattern
+- Renames them to `db_0_0_NUM_GUID` (preserving number and GUID)
+- Prints a summary of renamed and failed entries
+
+> **Note**: The `0_0` timestamp placeholders are intentional. Splunk uses bucket metadata files to determine time ranges, not the directory name itself. The renamed folders remain valid for Splunk restore operations.
+
+---
 
 ### Check Backup Status
 
@@ -366,6 +424,14 @@ Common rsync errors and solutions:
 - **"Permission denied"**: SSH user lacks read permissions on bucket directories
 - **Timeout**: Check network connectivity between backup server and indexers
 
+### High Number of Skipped Buckets
+
+The tool only backs up `db_` (warm/cold) buckets. Buckets logged as skipped or unresolved are typically:
+- **Hot buckets** (`hot_v1_*`): Actively being written — not backed up by design
+- **Replicated buckets** (`rb_*`): Replicated copies — only the primary `db_` copy is backed up
+
+This is expected behaviour. Only hot and rb_ bucket entries show up as `unresolved` in the state database.
+
 ## Output Files
 
 ### backup_manifest.csv
@@ -449,6 +515,8 @@ Typical performance (tested environment):
 2. **No parallel transfers**: Backups run sequentially
 3. **No compression**: Rsync transfers without compression (add `-z` to `--rsync-opts` if needed)
 4. **No bandwidth management**: Use `--bwlimit` in rsync options if needed
+5. **Only db_ buckets**: Hot buckets and rb_ (replicated) buckets are intentionally skipped
+6. **Placeholder timestamps**: If renaming wildcard folders, the script uses `0_0` placeholder timestamps
 
 ## Example: Bandwidth-Limited Compressed Backup
 
