@@ -2,11 +2,11 @@
 """
 Splunk Indexer Cluster Primary Bucket Backup Tool
 
-Production-ready tool for backing up Splunk indexer-cluster buckets from PRIMARY copies only.
-Supports stateful incremental backup, service mode, REST API enrichment, and comprehensive reporting.
+Back up closed primary buckets selected from a Cluster Manager JSON or CSV export.
+Supports incremental backup, service mode, and local reporting.
 
 Author: Mohammad Reza Asadi > exmrasadi@gmail.com
-Version: 1.0.0
+Version: 1.1.1
 Python: 3.11+
 """
 
@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -159,6 +160,7 @@ class SplunkBackupTool:
             "total_buckets": 0,
             "selected_primary": 0,
             "unresolved": 0,
+            "deferred_streaming": 0,
             "skipped_unchanged": 0,
             "queued_new": 0,
             "queued_changed": 0,
@@ -257,7 +259,7 @@ class SplunkBackupTool:
         actionable_records = self._determine_actions(backup_records)
         
         # Execute backup if requested
-        if self.args.execute and actionable_records:
+        if (self.args.execute or self.args.dry_run) and actionable_records:
             self.logger.info(f"Executing backup for {len(actionable_records)} buckets")
             self._execute_backups(actionable_records)
         elif actionable_records:
@@ -434,8 +436,10 @@ class SplunkBackupTool:
                 # Build backup paths
                 bucket_name = self._extract_bucket_name(bucket_id)
 
-                # Skip hot buckets — only back up db_ (warm/cold) buckets
-                if bucket_name is None:
+                if selected.status.lower() in {"streamingsource", "streamingtarget"}:
+                    self.stats["deferred_streaming"] += 1
+                    continue
+                if bucket_name is None or not re.fullmatch(r"[A-Za-z0-9_-]+", selected.index):
                     self.stats["unresolved"] += 1
                     continue
 
@@ -469,70 +473,28 @@ class SplunkBackupTool:
                 backup_records.append(backup_rec)
             else:
                 self.stats["unresolved"] += 1
-                self.logger.warning(f"Could not resolve primary for bucket: {bucket_id}")
+                self.logger.warning(f"Could not resolve primary for bucket {bucket_id}: {reason}")
         
         return backup_records
     
     def _select_best_peer(self, peers: List[PeerRecord]) -> Tuple[Optional[PeerRecord], str, str]:
-        """
-        Select best peer using prioritized logic:
-        1. Exact primary flag match (0xffffffffffffffff)
-        2. Searchable with bucket_flags present
-        3. Searchable without flags
-        4. Any peer with server_name
-        """
-        # Priority 1: Exact primary flag
-        primary_peers = [p for p in peers if p.bucket_flags == PRIMARY_FLAG]
-        
-        if len(primary_peers) == 1:
-            return primary_peers[0], "primary_flag_exact", "Single peer with primary flag"
-        elif len(primary_peers) > 1:
+        """Require exactly one manager-designated primary."""
+        primaries = [peer for peer in peers if peer.bucket_flags == PRIMARY_FLAG]
+        if len(primaries) > 1:
             self.stats["ambiguous_primary"] += 1
-            # Prefer Searchable among primaries
-            searchable_primaries = [p for p in primary_peers if p.search_state == "Searchable"]
-            if searchable_primaries:
-                return searchable_primaries[0], "primary_flag_searchable", "Primary flag + searchable (ambiguous)"
-            return primary_peers[0], "primary_flag_first", "Primary flag (ambiguous, took first)"
-        
-        # Priority 2: Searchable with flags present
-        searchable_with_flags = [
-            p for p in peers 
-            if p.search_state == "Searchable" and p.bucket_flags and p.server_name
-        ]
-        if searchable_with_flags:
-            return searchable_with_flags[0], "searchable_with_flags", "Searchable with bucket_flags"
-        
-        # Priority 3: Searchable
-        searchable = [p for p in peers if p.search_state == "Searchable" and p.server_name]
-        if searchable:
-            return searchable[0], "searchable_fallback", "Searchable peer (no primary flag)"
-        
-        # Priority 4: Any peer with server_name
-        with_server = [p for p in peers if p.server_name]
-        if with_server:
-            return with_server[0], "server_name_only", "Peer with server_name (last resort)"
-        
-        self.stats["missing_server_name"] += 1
-        return None, "unresolved", "No peer with server_name found"
+            return None, "unresolved", "Multiple peers with primary flag"
+        if not primaries:
+            return None, "unresolved", "No peer with primary flag"
+        if not primaries[0].server_name:
+            self.stats["missing_server_name"] += 1
+            return None, "unresolved", "Primary has no server name"
+        return primaries[0], "primary_flag_exact", "Single peer with primary flag"
     
     def _extract_bucket_name(self, bucket_id: str) -> Optional[str]:
-        """Extract bucket source glob pattern from bucket_id.
-
-        Returns a glob string matching both:
-          - db_TIMESTAMPS_NUM_GUID (warm/cold with timestamps)
-          - NUM_GUID (just number and GUID)
-        Skips rb_ and hot buckets by pattern.
-        """
-        if bucket_id.startswith('http'):
-            bucket_id = bucket_id.split('/')[-1]
-
-        parts = bucket_id.split('~')
-        if len(parts) == 3:
-            _index, number, guid = parts
-            # Match both db_*_NUM_GUID and bare NUM_GUID patterns
-            return f"*_{number}_{guid}"
-
-        return None
+        """Return the exact local ID and origin GUID from the manager record."""
+        match = re.fullmatch(r"[^~]+~([0-9]+)~([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})",
+                             bucket_id.rsplit("/", 1)[-1])
+        return "_".join(match.groups()) if match else None
     
     def _determine_actions(self, backup_records: List[BackupRecord]) -> List[BackupRecord]:
         """Determine which buckets need backup based on state"""
@@ -551,6 +513,12 @@ class SplunkBackupTool:
                 # Retry failed
                 rec.backup_action = "backup_retry"
                 rec.reason = f"Retry failed backup (attempts: {state['attempt_count']})"
+                self.stats["queued_changed"] += 1
+                actionable.append(rec)
+            elif not re.fullmatch(r"db_[0-9]+_[0-9]+_" + re.escape(self._extract_bucket_name(rec.bucket_id)),
+                                  os.path.basename(state["backup_path"] or "")):
+                rec.backup_action = "backup_retry"
+                rec.reason = "Previous state does not identify a completed db_ directory"
                 self.stats["queued_changed"] += 1
                 actionable.append(rec)
             elif state["checksum"] != rec.checksum and rec.checksum:
@@ -585,10 +553,11 @@ class SplunkBackupTool:
             
             if rsync_cmd is None:
                 self.stats["failed"] += 1
-                self.state.update_bucket_state(
-                    rec.bucket_id, rec.peer_guid, rec.server_name,
-                    rec.backup_destination_path, rec.checksum, "failed", "Bucket directory not found"
-                )
+                if not self.args.dry_run:
+                    self.state.update_bucket_state(
+                        rec.bucket_id, rec.peer_guid, rec.server_name,
+                        rec.backup_destination_path, rec.checksum, "failed", rec.reason
+                    )
                 continue
             
             rsync_cmd, resolved_dest = rsync_cmd
@@ -647,55 +616,34 @@ class SplunkBackupTool:
         if self.args.commands_out and rsync_commands:
             self._save_commands(rsync_commands)
     
-    def _find_bucket_dir(self, server: str, base_path: str, pattern: str) -> Optional[str]:
-        """Find actual bucket directory on indexer using SSH.
-        
-        Returns db_TIMESTAMPS_NUM_GUID or NUM_GUID buckets. Skips rb_ and hot_ buckets.
-        """
-        try:
-            remote_cmd = f"ls -d {base_path}/{pattern} 2>/dev/null | grep -v -E '^{base_path}/(rb_|hot_)' | head -1"
-            cmd = ["ssh", f"splunk@{server}", remote_cmd]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-            if result.returncode == 0 and result.stdout.strip():
-                full_path = result.stdout.strip()
-                return full_path
-            else:
-                self.logger.debug(f"Bucket not found (or is rb_/hot_): {pattern} on {server}")
-        except Exception as e:
-            self.logger.warning(f"SSH error for {pattern} on {server}: {e}")
-        return None
-
     def _build_rsync_command(self, rec: BackupRecord) -> Optional[Tuple[str, str]]:
-        """Build rsync command for a backup record.
-
-        Returns a tuple of (rsync_command, resolved_dest_path) or None if the
-        bucket directory cannot be found on the remote indexer.
-        """
-        opts = self.args.rsync_opts
-        
-        # Extract server and path from source
-        if ':' in rec.backup_source_path:
-            server, path = rec.backup_source_path.split(':', 1)
-            
-            # If path contains wildcard, find actual directory
-            if '*' in path:
-                actual_path = self._find_bucket_dir(server, os.path.dirname(path), os.path.basename(path))
-                if actual_path:
-                    source = f"splunk@{server}:{actual_path}"
-                    # Extract the real bucket directory name from resolved path
-                    bucket_dir = os.path.basename(actual_path)
-                    dest = os.path.join(rec.backup_destination_path, bucket_dir)
-                else:
-                    self.logger.error(f"Cannot resolve bucket directory: {path} on {server}")
-                    return None
-            else:
-                source = f"splunk@{server}:{path}"
-                dest = rec.backup_destination_path
-        else:
-            source = rec.backup_source_path
-            dest = rec.backup_destination_path
-        
-        return f"rsync {opts} {source}/ {dest}/", dest
+        suffix = self._extract_bucket_name(rec.bucket_id)
+        home = os.path.join(self.args.base_remote_path, rec.index, "db")
+        cold = (os.path.join(self.args.cold_remote_root, rec.index) if self.args.cold_remote_root
+                else os.path.join(self.args.base_remote_path, rec.index, "colddb"))
+        roots = (home, cold)
+        probe = (f'for root in {shlex.join(roots)}; do for bucket in "$root"/db_*_*_{suffix}; do '
+                 'if [ -d "$bucket" ]; then printf "%s\\n" "$bucket"; fi; done; done')
+        try:
+            result = subprocess.run(["ssh", "-o", "BatchMode=yes", f"splunk@{rec.server_name}", probe],
+                                    capture_output=True, text=True, timeout=15, check=True)
+            for actual in result.stdout.splitlines():
+                parent, name = os.path.split(actual)
+                rolled = re.fullmatch(r"db_[0-9]+_[0-9]+_" + re.escape(suffix), name)
+                if parent not in roots or not rolled:
+                    continue
+                dest = os.path.join(rec.backup_destination_path, name)
+                rec.backup_source_path = f"{rec.server_name}:{actual}"
+                rec.backup_destination_path = dest
+                source = f"splunk@{rec.server_name}:{actual}/"
+                return shlex.join(["rsync", *shlex.split(self.args.rsync_opts), source, dest + "/"]), dest
+            rec.reason = f"No eligible directory for {suffix} in {home} or {cold} on {rec.server_name}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            rec.reason = f"SSH lookup failed on {rec.server_name}: {exc}"
+            if isinstance(exc, subprocess.CalledProcessError):
+                rec.reason += f": {exc.stderr.strip()[:300]}"
+        self.logger.error(rec.reason)
+        return None
     
     def _save_commands(self, commands: List[str]):
         """Save rsync commands to shell script"""
@@ -795,6 +743,9 @@ Examples:
     parser.add_argument('--interval', type=int, default=DEFAULT_INTERVAL,
                        help=f'Service mode interval in seconds (default: {DEFAULT_INTERVAL})')
     
+    parser.add_argument('--version', action='version', version='%(prog)s 1.1.1')
+    parser.add_argument('--cold-remote-root', help='Cold root containing one directory per index (e.g. /cold-data)')
+
     # Backup configuration
     parser.add_argument('--base-remote-path', type=str, default=DEFAULT_BASE_REMOTE_PATH,
                        help=f'Base Splunk bucket path on indexers (default: {DEFAULT_BASE_REMOTE_PATH})')

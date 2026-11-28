@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.db
+*.db-*
+*.log
+*.csv
+*.json
+!examples/buckets.json
+/backup/
+/backup_commands.sh
+.env
+*.pem
+*.key

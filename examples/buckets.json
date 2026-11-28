@@ -1,0 +1,24 @@
+{
+  "entry": [
+    {
+      "name": "example~42~00000000-0000-4000-8000-000000000001",
+      "content": {
+        "index": "example",
+        "peers": {
+          "00000000-0000-4000-8000-000000000001": {
+            "bucket_flags": "0xffffffffffffffff",
+            "server_name": "indexer-1.example.invalid",
+            "search_state": "Searchable",
+            "status": "Complete"
+          },
+          "00000000-0000-4000-8000-000000000002": {
+            "bucket_flags": "0x0",
+            "server_name": "indexer-2.example.invalid",
+            "search_state": "Searchable",
+            "status": "Complete"
+          }
+        }
+      }
+    }
+  ]
+}

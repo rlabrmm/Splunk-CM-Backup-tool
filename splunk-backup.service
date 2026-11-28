@@ -1,0 +1,29 @@
+[Unit]
+Description=Splunk primary bucket backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=splunk
+Group=splunk
+WorkingDirectory=/opt/splunk-backup
+StateDirectory=splunk-backup
+UMask=0077
+Environment=SPLUNK_BASE_ROOT=/data
+Environment=SPLUNK_COLD_ROOT=/cold-data
+ExecStart=/usr/bin/python3 /opt/splunk-backup/splunk_backup_primary.py \
+  --input /opt/splunk-backup/buckets.json --destination /backup/splunk \
+  --base-remote-path ${SPLUNK_BASE_ROOT} --cold-remote-root ${SPLUNK_COLD_ROOT} \
+  --state-file /var/lib/splunk-backup/state.db \
+  --manifest-out /var/lib/splunk-backup/backup_manifest.csv \
+  --summary-out /var/lib/splunk-backup/backup_summary.json \
+  --execute --mode service --interval 3600
+Restart=on-failure
+RestartSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/backup/splunk
+
+[Install]
+WantedBy=multi-user.target
